@@ -1,0 +1,384 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Wolf Map</title>
+<meta name="description" content="Private field map for the Twisp wolf pack project: pins, tracks, filters and timeline.">
+<meta name="robots" content="noindex, nofollow">
+<meta name="theme-color" content="#24584a">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="Wolf Map">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600&family=Barlow+Semi+Condensed:wght@500;600;700&display=swap">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<style>
+  /* ---------- tokens: Methow winter ---------- */
+  :root {
+    --ink: #18262b; --ink-2: #3b4a50; --muted: #6b7a80; --line: #dde4e6; --frost: #f2f5f6; --white: #fff;
+    --conifer: #24584a; --conifer-dark: #1b4639; --conifer-tint: #e4efea; --amber: #c27a0e; --red: #c0392b;
+    --map-bg: #e6eae8; --shadow: 0 6px 24px rgba(24, 38, 43, .16);
+    --ui: "Barlow", system-ui, "Segoe UI", sans-serif; --cond: "Barlow Semi Condensed", "Barlow", system-ui, sans-serif;
+    --safe-t: env(safe-area-inset-top, 0px); --safe-b: env(safe-area-inset-bottom, 0px);
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overscroll-behavior: none; }
+  body { font: 15px/1.45 var(--ui); color: var(--ink); background: var(--white); font-variant-numeric: tabular-nums; -webkit-font-smoothing: antialiased; -webkit-tap-highlight-color: transparent; }
+  button, input, select, textarea { font: inherit; color: inherit; }
+  input, select, textarea { font-size: 16px; }
+  button { cursor: pointer; }
+  :focus-visible { outline: 2px solid var(--conifer); outline-offset: 2px; }
+  [hidden] { display: none !important; }
+  svg { display: block; }
+  @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+
+  /* ---------- shell ---------- */
+  #app { display: grid; grid-template-rows: calc(56px + var(--safe-t)) 1fr; grid-template-columns: 320px 1fr; height: 100%; }
+  .topbar { grid-column: 1 / -1; display: flex; align-items: center; gap: 12px; padding: var(--safe-t) 14px 0; border-bottom: 1px solid var(--line); background: var(--white); z-index: 1002; }
+  .brand { display: flex; align-items: center; gap: 10px; width: 290px; flex: none; }
+  .mark { width: 32px; height: 32px; border-radius: 8px; background: var(--conifer); display: grid; place-items: center; flex: none; }
+  .brand-name { font: 600 18px/1.1 var(--cond); }
+  .brand-sub { font-size: 12.5px; color: var(--muted); }
+  .search { position: relative; flex: 1; max-width: 420px; min-width: 0; }
+  .search svg { position: absolute; left: 11px; top: 50%; transform: translateY(-50%); color: var(--muted); pointer-events: none; }
+  .search input { width: 100%; height: 38px; border: 1px solid var(--line); border-radius: 8px; background: var(--frost); padding: 0 12px 0 34px; }
+  .search input:focus { background: var(--white); border-color: var(--conifer); outline: none; box-shadow: 0 0 0 3px var(--conifer-tint); }
+  .top-right { margin-left: auto; display: flex; align-items: center; gap: 8px; }
+  .btn { height: 38px; display: inline-flex; align-items: center; justify-content: center; gap: 7px; padding: 0 14px; border-radius: 8px; border: 1px solid var(--line); background: var(--white); font-weight: 500; white-space: nowrap; }
+  .btn:hover { background: var(--frost); }
+  .btn.primary { background: var(--conifer); border-color: var(--conifer); color: #fff; }
+  .btn.primary:hover { background: var(--conifer-dark); }
+  .btn.danger { color: var(--red); }
+  .btn.icon { width: 38px; padding: 0; }
+  .btn.wide { width: 100%; }
+  .sync { height: 30px; display: inline-flex; align-items: center; gap: 7px; padding: 0 11px; border-radius: 999px; border: 1px solid var(--line); background: var(--white); font-size: 13px; color: var(--ink-2); white-space: nowrap; }
+  .sync i { width: 8px; height: 8px; border-radius: 50%; background: #2b8a3e; flex: none; }
+  .sync.wait i { background: var(--amber); } .sync.off i { background: #8a979c; } .sync.err i { background: var(--red); }
+  .sync.busy i { animation: pulse 1s infinite; }
+  @keyframes pulse { 50% { opacity: .3; } }
+
+  /* ---------- side panel ---------- */
+  .panel { border-right: 1px solid var(--line); background: var(--white); display: flex; flex-direction: column; min-height: 0; z-index: 1001; }
+  .tabs { display: flex; padding: 0 12px; border-bottom: 1px solid var(--line); flex: none; }
+  .tab { flex: 1; height: 44px; border: 0; background: none; color: var(--muted); font-weight: 500; position: relative; }
+  .tab[aria-selected="true"] { color: var(--ink); font-weight: 600; }
+  .tab[aria-selected="true"]::after { content: ""; position: absolute; left: 12px; right: 12px; bottom: -1px; height: 2px; border-radius: 2px; background: var(--conifer); }
+  .tab.mobile-only { display: none; }
+  .panel-body { overflow-y: auto; flex: 1; padding-bottom: 24px; -webkit-overflow-scrolling: touch; }
+  .section { padding: 16px; border-bottom: 1px solid var(--line); }
+  .section:last-child { border-bottom: 0; }
+  .sec-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
+  .sec-title { font: 600 15.5px/1.2 var(--cond); margin: 0; }
+  .link { border: 0; background: none; padding: 0; color: var(--conifer); font-weight: 500; font-size: 13.5px; white-space: nowrap; }
+  .link:hover { text-decoration: underline; }
+  .link + .link { margin-left: 12px; }
+  .status { font-size: 13.5px; color: var(--muted); flex: 1; }
+  .status.on { color: var(--conifer); font-weight: 500; }
+  .label { font-size: 13.5px; color: var(--ink-2); margin: 14px 0 6px; display: block; }
+  .seg { display: flex; background: var(--frost); border: 1px solid var(--line); border-radius: 8px; padding: 3px; }
+  .seg button { flex: 1; border: 0; background: none; min-height: 32px; border-radius: 6px; color: var(--ink-2); font-weight: 500; }
+  .seg button[aria-pressed="true"] { background: var(--white); color: var(--ink); box-shadow: 0 1px 2px rgba(24,38,43,.12), 0 0 0 1px var(--line); }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .chip { min-height: 32px; padding: 0 12px; border-radius: 999px; border: 1px solid var(--line); background: var(--white); color: var(--ink-2); font-weight: 500; font-size: 13.5px; display: inline-flex; align-items: center; gap: 6px; }
+  .chip:hover { background: var(--frost); }
+  .chip[aria-pressed="true"] { background: var(--conifer-tint); border-color: #b9d3c8; color: var(--conifer-dark); }
+  .chip .n { color: var(--muted); font-weight: 400; }
+  .dates { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 8px; margin-top: 10px; }
+  .dates label { font-size: 12.5px; color: var(--muted); display: grid; gap: 4px; }
+  input[type=date], input[type=time], input[type=text], input[type=number], input[type=password], textarea, select { min-height: 38px; border: 1px solid var(--line); border-radius: 8px; padding: 0 10px; background: var(--white); width: 100%; min-width: 0; }
+  textarea { padding: 8px 10px; min-height: 76px; resize: vertical; }
+  .type-list { display: grid; gap: 2px; margin: 0 -8px; }
+  .type-row { display: flex; align-items: center; gap: 10px; width: 100%; border: 0; background: none; padding: 7px 8px; border-radius: 8px; text-align: left; }
+  .type-row:hover { background: var(--frost); }
+  .type-row .name { flex: 1; }
+  .type-row .n { color: var(--muted); min-width: 20px; text-align: right; }
+  .tick { width: 18px; height: 18px; border-radius: 5px; border: 1.5px solid #b8c3c7; display: grid; place-items: center; flex: none; }
+  .type-row[aria-pressed="true"] .tick { background: var(--conifer); border-color: var(--conifer); }
+  .type-row[aria-pressed="false"] .name, .type-row[aria-pressed="false"] .badge { opacity: .45; }
+  .badge { min-width: 30px; height: 20px; padding: 0 5px; border-radius: 10px; display: inline-grid; place-items: center; font: 600 11px/1 var(--cond); letter-spacing: .03em; flex: none; box-shadow: inset 0 0 0 1.5px rgba(255,255,255,.9), 0 0 0 1px rgba(24,38,43,.12); }
+  .switch-row { display: flex; align-items: center; gap: 12px; padding: 7px 0; cursor: pointer; }
+  .switch-row .txt { flex: 1; min-width: 0; }
+  .switch-row .txt b { display: block; font-weight: 500; }
+  .switch-row .txt small { display: block; color: var(--muted); font-size: 12.5px; }
+  .switch-row .n { color: var(--muted); }
+  .switch { appearance: none; -webkit-appearance: none; width: 38px; height: 22px; border-radius: 999px; background: #c9d2d5; position: relative; flex: none; margin: 0; cursor: pointer; }
+  .switch::after { content: ""; position: absolute; top: 2px; left: 2px; width: 18px; height: 18px; border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgba(0,0,0,.25); transition: left .15s; }
+  .switch:checked { background: var(--conifer); }
+  .switch:checked::after { left: 18px; }
+  .indent { padding: 2px 0 8px; }
+  .slider { display: flex; align-items: center; gap: 10px; font-size: 12.5px; color: var(--muted); }
+  input[type=range] { flex: 1; accent-color: var(--conifer); }
+  .basemaps { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .basemap { border: 1px solid var(--line); border-radius: 10px; padding: 4px; background: var(--white); text-align: left; }
+  .basemap .thumb { height: 64px; border-radius: 7px; background: linear-gradient(135deg, #d9e2dd, #b9c8c0); overflow: hidden; }
+  .basemap img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .basemap span { display: block; padding: 6px 4px 2px; font-weight: 500; font-size: 13px; }
+  .basemap[aria-pressed="true"] { border-color: var(--conifer); box-shadow: 0 0 0 2px var(--conifer-tint), inset 0 0 0 1px var(--conifer); }
+  .land { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 12px; margin-top: 10px; font-size: 12.5px; color: var(--ink-2); }
+  .land span { display: flex; align-items: center; gap: 7px; }
+  .land i { width: 12px; height: 12px; border-radius: 3px; box-shadow: inset 0 0 0 1px rgba(24,38,43,.25); flex: none; }
+  .note { font-size: 12.5px; color: var(--muted); margin-top: 8px; }
+
+  /* ---------- map + insight ---------- */
+  .main { display: grid; grid-template-rows: 1fr auto; min-width: 0; min-height: 0; }
+  .map-wrap { position: relative; min-height: 0; }
+  #map { position: absolute; inset: 0; background: var(--map-bg); }
+  .insight { border-top: 1px solid var(--line); background: var(--white); display: grid; grid-template-columns: 300px 1fr; min-height: 132px; }
+  .stats { display: grid; grid-template-columns: 1fr 1fr; padding: 14px 18px; gap: 10px 18px; border-right: 1px solid var(--line); align-content: center; }
+  .stat b { display: block; font: 600 24px/1.05 var(--cond); }
+  .stat span { font-size: 12.5px; color: var(--muted); }
+  .timeline { padding: 12px 18px 10px; min-width: 0; display: flex; flex-direction: column; }
+  .tl-head { display: flex; align-items: baseline; gap: 14px; flex-wrap: wrap; }
+  .tl-head .sec-title { margin-right: auto; }
+  .age-key { display: flex; gap: 10px; flex-wrap: wrap; font-size: 12.5px; color: var(--ink-2); }
+  .age-key span { display: inline-flex; align-items: center; gap: 5px; }
+  .age-key i { width: 10px; height: 10px; border-radius: 50%; }
+  #tl { flex: 1; min-height: 78px; width: 100%; margin-top: 6px; cursor: crosshair; touch-action: none; user-select: none; -webkit-user-select: none; }
+  #tl text { font: 500 11px var(--ui); fill: var(--muted); }
+  .tl-foot { font-size: 12px; color: var(--muted); }
+
+  /* ---------- map furniture ---------- */
+  .wm-icon { background: none; border: none; }
+  .pin { width: 26px; height: 26px; border-radius: 50%; display: grid; place-items: center; font: 700 10.5px/1 var(--cond); letter-spacing: .02em; box-shadow: 0 0 0 2px #fff, 0 2px 6px rgba(24,38,43,.45); }
+  .pin.nodate { box-shadow: 0 0 0 2px #fff, 0 0 0 4px rgba(24,38,43,.35), 0 2px 6px rgba(24,38,43,.45); }
+  .pin.pending { box-shadow: 0 0 0 2px #fff, 0 0 0 4px var(--amber), 0 2px 6px rgba(24,38,43,.45); }
+  .place { display: grid; place-items: center; box-shadow: 0 0 0 2px #fff, 0 2px 6px rgba(24,38,43,.45); font: 700 10px/1 var(--cond); }
+  .place.fav { width: 26px; height: 26px; border-radius: 50%; background: #f0b429; color: var(--ink); font-size: 15px; }
+  .place.cam { width: 32px; height: 20px; border-radius: 5px; background: var(--ink); color: #fff; letter-spacing: .04em; }
+  .faded { opacity: .35; filter: grayscale(1); transform: scale(.75); }
+  .ov-shade { mix-blend-mode: multiply; }
+  .me { width: 16px; height: 16px; border-radius: 50%; background: #1a73e8; box-shadow: 0 0 0 3px #fff, 0 0 0 8px rgba(26,115,232,.25); }
+  .leaflet-container { font: 13px/1.4 var(--ui); }
+  .leaflet-bar { border: 0 !important; box-shadow: var(--shadow) !important; border-radius: 10px !important; overflow: hidden; }
+  .leaflet-bar a { width: 38px !important; height: 38px !important; line-height: 38px !important; color: var(--ink) !important; border-bottom-color: var(--line) !important; font: 500 18px/38px var(--ui) !important; }
+  .leaflet-bar a:hover { background: var(--frost) !important; }
+  .leaflet-control-scale-line { border-color: var(--ink-2); color: var(--ink-2); background: rgba(255,255,255,.8); font: 500 11px var(--ui); }
+  .leaflet-control-attribution { font: 10.5px var(--ui); background: rgba(255,255,255,.8) !important; }
+  .coords { background: rgba(255,255,255,.92); padding: 4px 10px; border-radius: 999px; font: 500 12px var(--ui); color: var(--ink-2); box-shadow: 0 1px 4px rgba(24,38,43,.18); }
+  .leaflet-popup-content-wrapper { border-radius: 12px; box-shadow: var(--shadow); padding: 0; }
+  .leaflet-popup-content { margin: 14px 16px; min-width: 230px; font: 14px/1.45 var(--ui); color: var(--ink); }
+  .leaflet-popup-tip { box-shadow: none; }
+  .leaflet-container a.leaflet-popup-close-button { top: 8px; right: 8px; color: var(--muted); }
+  .pop-head { display: flex; align-items: center; gap: 10px; margin-bottom: 2px; padding-right: 14px; }
+  .pop-head h3 { font: 600 17px/1.15 var(--cond); margin: 0; }
+  .pid { margin-left: auto; font: 500 12px var(--ui); color: var(--muted); background: var(--frost); border-radius: 999px; padding: 2px 8px; white-space: nowrap; }
+  .pop-name { color: var(--ink-2); margin-bottom: 10px; }
+  .pop dl { display: grid; grid-template-columns: auto 1fr; gap: 4px 14px; margin: 0; font-size: 13px; }
+  .pop dt { color: var(--muted); } .pop dd { margin: 0; overflow-wrap: anywhere; }
+  .pop .muted { color: var(--muted); } .pop .warn { color: #a3461c; }
+  .pop-actions { display: flex; gap: 6px; margin-top: 12px; }
+  .pop-actions .btn { height: 34px; padding: 0 12px; font-size: 13.5px; flex: 1; }
+
+  /* ---------- modes, sheets, toasts ---------- */
+  .crosshair { position: absolute; left: 50%; top: 50%; width: 44px; height: 44px; margin: -22px 0 0 -22px; z-index: 900; pointer-events: none; }
+  .crosshair::before, .crosshair::after { content: ""; position: absolute; background: var(--ink); box-shadow: 0 0 0 1.5px #fff; }
+  .crosshair::before { left: 21px; top: 0; width: 2px; height: 44px; }
+  .crosshair::after { top: 21px; left: 0; height: 2px; width: 44px; }
+  .crosshair i { position: absolute; inset: 14px; border: 2px solid var(--red); border-radius: 50%; box-shadow: 0 0 0 1.5px #fff; }
+  .modecard { position: absolute; left: 50%; bottom: 16px; transform: translateX(-50%); width: min(520px, calc(100% - 24px)); background: var(--white); border-radius: 14px; box-shadow: var(--shadow); padding: 14px; z-index: 950; }
+  .modecard p { margin: 0 0 10px; color: var(--ink-2); }
+  .modecard .big { font: 600 22px/1.1 var(--cond); color: var(--ink); }
+  .modecard .row { display: flex; gap: 8px; flex-wrap: wrap; }
+  .modecard .row .btn { flex: 1; min-width: 0; }
+  .rec-dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; background: var(--red); margin-right: 6px; animation: pulse 1.2s infinite; }
+  .backdrop { position: fixed; inset: 0; background: rgba(24,38,43,.35); z-index: 2000; display: flex; align-items: center; justify-content: center; padding: 16px; }
+  .sheet { background: var(--white); border-radius: 16px; box-shadow: var(--shadow); width: min(520px, 100%); max-height: calc(100% - 32px); overflow-y: auto; padding: 18px 18px 16px; }
+  .sheet h2 { font: 600 22px/1.15 var(--cond); margin: 0 0 4px; }
+  .sheet .sub { color: var(--muted); font-size: 13.5px; margin-bottom: 4px; }
+  .sheet .actions { display: flex; gap: 8px; margin-top: 18px; position: sticky; bottom: -16px; background: var(--white); padding: 10px 0 4px; }
+  .sheet .actions .btn { flex: 1; height: 44px; }
+  .tgrid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
+  .tbtn { border: 1px solid var(--line); background: var(--white); border-radius: 10px; padding: 8px 4px 6px; display: grid; justify-items: center; gap: 5px; font-size: 12px; color: var(--ink-2); min-height: 60px; text-align: center; line-height: 1.15; }
+  .tbtn[aria-pressed="true"] { border-color: var(--conifer); background: var(--conifer-tint); color: var(--ink); box-shadow: inset 0 0 0 1px var(--conifer); }
+  .stepper { display: inline-flex; align-items: center; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+  .stepper button { width: 44px; height: 40px; border: 0; background: var(--frost); font-size: 20px; }
+  .stepper input { width: 64px; border: 0; text-align: center; border-radius: 0; min-height: 40px; }
+  .two { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px; }
+  .toasts { position: fixed; left: 50%; bottom: calc(24px + var(--safe-b)); transform: translateX(-50%); z-index: 3000; display: grid; gap: 8px; width: min(440px, calc(100% - 24px)); pointer-events: none; }
+  .toast { background: var(--ink); color: #fff; border-radius: 10px; padding: 11px 14px; display: flex; align-items: center; gap: 12px; box-shadow: var(--shadow); pointer-events: auto; font-size: 14px; }
+  .toast button { margin-left: auto; border: 0; background: none; color: #9fe0c8; font-weight: 600; }
+  .empty-card { position: absolute; z-index: 900; left: 50%; top: 50%; transform: translate(-50%, -50%); width: min(380px, calc(100% - 32px)); background: var(--white); border-radius: 14px; box-shadow: var(--shadow); padding: 22px 22px 18px; }
+  .empty-card h2 { font: 600 22px/1.15 var(--cond); margin: 12px 0 6px; }
+  .empty-card p { margin: 0 0 14px; color: var(--ink-2); }
+  .empty-card .row { display: flex; gap: 8px; }
+
+  /* ---------- login ---------- */
+  .login { position: fixed; inset: 0; z-index: 4000; background: var(--conifer); display: grid; place-items: center; padding: 20px; }
+  .login form { background: var(--white); border-radius: 16px; padding: 26px 24px 22px; width: min(380px, 100%); box-shadow: var(--shadow); }
+  .login h1 { font: 600 28px/1.1 var(--cond); margin: 14px 0 4px; }
+  .login p { color: var(--muted); margin: 0 0 16px; }
+  .login .btn { width: 100%; height: 46px; margin-top: 14px; }
+  .login .err { color: var(--red); font-size: 13.5px; margin-top: 10px; min-height: 1em; }
+
+  /* ---------- mobile ---------- */
+  .toolbar { display: none; }
+  @media (max-width: 860px) {
+    #app { grid-template-columns: 1fr; grid-template-rows: calc(56px + var(--safe-t)) 1fr auto; }
+    .topbar { gap: 8px; padding-left: 10px; padding-right: 10px; }
+    .brand { width: auto; }
+    .brand-text, .desk-only { display: none !important; }
+    .sync span { display: none; }
+    .sync { padding: 0 10px; }
+    .panel { position: fixed; top: calc(56px + var(--safe-t)); bottom: 0; left: 0; width: min(360px, 90vw); transform: translateX(-102%); box-shadow: var(--shadow); transition: transform .2s ease; padding-bottom: var(--safe-b); }
+    .panel.open { transform: none; }
+    .tab.mobile-only { display: block; }
+    .main { grid-template-rows: 1fr; }
+    .main > .insight { display: none; }
+    #pane-stats .insight { display: block; border: 0; min-height: 0; }
+    #pane-stats .stats { grid-template-columns: 1fr 1fr; border-right: 0; border-bottom: 1px solid var(--line); }
+    #pane-stats .timeline { min-height: 170px; }
+    .toolbar { display: flex; gap: 8px; padding: 8px 10px calc(8px + var(--safe-b)); border-top: 1px solid var(--line); background: var(--white); z-index: 1002; }
+    .toolbar .btn { flex: 1; height: 46px; font-size: 15px; }
+    .modecard { bottom: 10px; }
+    .backdrop { align-items: flex-end; padding: 0; }
+    .sheet { border-radius: 16px 16px 0 0; max-height: 92%; padding-bottom: calc(16px + var(--safe-b)); }
+    .toasts { bottom: calc(76px + var(--safe-b)); }
+  }
+</style>
+</head>
+<body>
+<div class="login" id="login" hidden>
+  <form id="loginForm" autocomplete="on">
+    <div class="mark" style="width:44px;height:44px;border-radius:11px" aria-hidden="true">
+      <svg width="26" height="26" viewBox="0 0 24 24" fill="#fff"><ellipse cx="6" cy="9" rx="2.1" ry="2.8" transform="rotate(-18 6 9)"/><ellipse cx="10.2" cy="5.6" rx="2.1" ry="2.9" transform="rotate(-6 10.2 5.6)"/><ellipse cx="14.6" cy="5.8" rx="2.1" ry="2.9" transform="rotate(8 14.6 5.8)"/><ellipse cx="18.4" cy="9.6" rx="2.1" ry="2.8" transform="rotate(20 18.4 9.6)"/><path d="M12.3 11.2c2.9 0 5.6 3.4 5.6 6.2 0 2.1-1.6 3.2-3.3 3.2-1 0-1.6-.5-2.3-.5s-1.4.5-2.5.5c-1.7 0-3.2-1.1-3.2-3.2 0-2.8 2.8-6.2 5.7-6.2z"/></svg>
+    </div>
+    <h1>Wolf Map</h1>
+    <p>Twisp wolf pack field map. Enter the team password.</p>
+    <input type="text" name="username" id="loginUser" autocomplete="username" hidden>
+    <label class="label" for="loginPass" style="margin-top:0">Team password</label>
+    <input type="password" id="loginPass" autocomplete="current-password" required>
+    <label class="label" for="loginName">Your name (shown on the pins you add)</label>
+    <input type="text" id="loginName" autocomplete="given-name" placeholder="Andrew">
+    <button class="btn primary" type="submit" id="loginBtn">Sign in</button>
+    <div class="err" id="loginErr" role="alert"></div>
+  </form>
+</div>
+
+<div id="nolib" hidden style="padding:48px;max-width:520px"><h2>Wolf Map couldn't start</h2><p>It needs an internet connection the first time it opens on a device. Connect and reload.</p></div>
+
+<div id="app">
+  <header class="topbar">
+    <div class="brand">
+      <div class="mark" aria-hidden="true">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="#fff"><ellipse cx="6" cy="9" rx="2.1" ry="2.8" transform="rotate(-18 6 9)"/><ellipse cx="10.2" cy="5.6" rx="2.1" ry="2.9" transform="rotate(-6 10.2 5.6)"/><ellipse cx="14.6" cy="5.8" rx="2.1" ry="2.9" transform="rotate(8 14.6 5.8)"/><ellipse cx="18.4" cy="9.6" rx="2.1" ry="2.8" transform="rotate(20 18.4 9.6)"/><path d="M12.3 11.2c2.9 0 5.6 3.4 5.6 6.2 0 2.1-1.6 3.2-3.3 3.2-1 0-1.6-.5-2.3-.5s-1.4.5-2.5.5c-1.7 0-3.2-1.1-3.2-3.2 0-2.8 2.8-6.2 5.7-6.2z"/></svg>
+      </div>
+      <div class="brand-text"><div class="brand-name">Twisp Wolf Pack</div><div class="brand-sub">Field map</div></div>
+    </div>
+    <div class="search">
+      <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="7" cy="7" r="4.8"/><path d="m10.6 10.6 3.4 3.4"/></svg>
+      <input type="search" id="q" placeholder="Search pins and notes" aria-label="Search pins and notes">
+    </div>
+    <div class="top-right">
+      <button class="sync" id="sync" title="Sync now"><i></i><span id="syncText">Synced</span></button>
+      <button class="btn primary desk-only" id="addPinTop"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M8 3v10M3 8h10"/></svg>Add pin</button>
+      <button class="btn desk-only" id="trackTop">Add track</button>
+      <button class="btn icon desk-only" id="fit" title="Zoom to all data" aria-label="Zoom to all data"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 5.5V2h3.5M10.5 2H14v3.5M14 10.5V14h-3.5M5.5 14H2v-3.5"/></svg></button>
+      <button class="btn icon" id="menuBtn" title="Menu" aria-label="Menu"><svg width="18" height="18" viewBox="0 0 18 18" fill="currentColor"><circle cx="9" cy="3.5" r="1.6"/><circle cx="9" cy="9" r="1.6"/><circle cx="9" cy="14.5" r="1.6"/></svg></button>
+    </div>
+  </header>
+
+  <aside class="panel" id="panel">
+    <div class="tabs" role="tablist">
+      <button class="tab" role="tab" id="tab-filters" aria-selected="true" aria-controls="pane-filters">Filters</button>
+      <button class="tab" role="tab" id="tab-layers" aria-selected="false" aria-controls="pane-layers">Map layers</button>
+      <button class="tab mobile-only" role="tab" id="tab-stats" aria-selected="false" aria-controls="pane-stats">Stats</button>
+    </div>
+
+    <div class="panel-body" id="pane-filters" role="tabpanel">
+      <div class="section">
+        <div class="sec-head" style="margin-bottom:0"><div class="status" id="status"></div><button class="link" id="resetAll">Reset filters</button></div>
+        <span class="label">Color pins by</span>
+        <div class="seg" id="modeSeg"><button data-mode="age" aria-pressed="true">When seen</button><button data-mode="type" aria-pressed="false">Sign type</button></div>
+        <span class="label">Pins outside the filters</span>
+        <div class="seg" id="viewSeg"><button data-view="hide" aria-pressed="true">Hide</button><button data-view="fade" aria-pressed="false">Fade</button></div>
+      </div>
+      <div class="section">
+        <div class="sec-head"><h2 class="sec-title">Dates</h2></div>
+        <div class="chips" id="quick"><button class="chip" data-days="7">7 days</button><button class="chip" data-days="30">30 days</button><button class="chip" data-days="90">90 days</button><button class="chip" data-days="all">All</button></div>
+        <div class="dates"><label>From<input type="date" id="from"></label><label>To<input type="date" id="to"></label></div>
+      </div>
+      <div class="section">
+        <div class="sec-head"><h2 class="sec-title">Sign types</h2><span><button class="link" id="typesAll">All</button><button class="link" id="typesNone">None</button></span></div>
+        <div class="type-list" id="types"></div>
+      </div>
+      <div class="section">
+        <div class="sec-head"><h2 class="sec-title">Confidence</h2></div>
+        <div class="chips" id="conf"></div>
+      </div>
+      <div class="section">
+        <div class="sec-head"><h2 class="sec-title">Show on map</h2></div>
+        <label class="switch-row" id="areaRow"><span class="txt"><b>Study area only</b><small id="areaNote">Leaves pins outside the area out of the counts</small></span><input type="checkbox" class="switch" id="areaOnly"></label>
+        <label class="switch-row"><span class="txt"><b>Tracks</b><small>Walks, recorded or drawn</small></span><span class="n" id="trkCount"></span><input type="checkbox" class="switch" id="showTracks" checked></label>
+        <label class="switch-row"><span class="txt"><b>Sign pins</b><small>Tracks, scat, kills, sightings and more</small></span><input type="checkbox" class="switch" id="showSign" checked></label>
+        <label class="switch-row"><span class="txt"><b>Favorite spots and cameras</b><small>Shown whatever the dates</small></span><span class="n" id="placeCount"></span><input type="checkbox" class="switch" id="showPlaces" checked></label>
+      </div>
+    </div>
+
+    <div class="panel-body" id="pane-layers" role="tabpanel" hidden>
+      <div class="section"><div class="sec-head"><h2 class="sec-title">Basemap</h2></div><div class="basemaps" id="basemaps"></div></div>
+      <div class="section">
+        <div class="sec-head"><h2 class="sec-title">Overlays</h2></div>
+        <label class="switch-row"><span class="txt"><b>Terrain shading</b><small>Makes ridges and drainages stand out</small></span><input type="checkbox" class="switch" data-ov="shade"></label>
+        <div class="indent" id="box-shade" hidden><div class="slider">Strength <input type="range" min="0.15" max="0.9" step="0.05" data-op="shade" aria-label="Terrain shading strength"></div></div>
+        <label class="switch-row"><span class="txt"><b>Contour lines</b><small>USGS contours. Zoom in to see them</small></span><input type="checkbox" class="switch" data-ov="contours"></label>
+        <label class="switch-row"><span class="txt"><b>Roads and place names</b><small>Labels for the satellite views</small></span><input type="checkbox" class="switch" data-ov="roads"></label>
+        <label class="switch-row"><span class="txt"><b>Public and private land</b><small>Who manages the land (BLM data)</small></span><input type="checkbox" class="switch" data-ov="land"></label>
+        <div class="indent" id="box-land" hidden>
+          <div class="slider">Opacity <input type="range" min="0.15" max="0.9" step="0.05" data-op="land" aria-label="Land overlay opacity"></div>
+          <div class="land" id="landLegend"></div>
+          <div class="note">Shows the managing agency, not survey lines.</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="panel-body" id="pane-stats" role="tabpanel" hidden></div>
+  </aside>
+
+  <main class="main">
+    <div class="map-wrap">
+      <div id="map" aria-label="Map"></div>
+      <div class="crosshair" id="crosshair" hidden><i></i></div>
+      <div class="modecard" id="modecard" hidden></div>
+      <div class="empty-card" id="empty" hidden>
+        <h2>No field data yet</h2>
+        <p>Add a pin where you found sign, or record your walk. Everything you add saves to the team's shared map.</p>
+        <div class="row"><button class="btn primary" id="emptyAdd">Add a pin</button><button class="btn" id="emptyClose">Explore the map</button></div>
+      </div>
+    </div>
+    <section class="insight" id="insight" aria-label="Summary">
+      <div class="stats">
+        <div class="stat"><b id="stSign">0</b><span>sign pins</span></div>
+        <div class="stat"><b id="stKm">0</b><span id="stMi">km walked</span></div>
+        <div class="stat"><b id="stOut">0</b><span>outings</span></div>
+        <div class="stat"><b id="stRate">&ndash;</b><span>sign per 10 km</span></div>
+      </div>
+      <div class="timeline">
+        <div class="tl-head"><h2 class="sec-title">Sign over time</h2><div class="age-key" id="ageKey"></div></div>
+        <svg id="tl" role="img" aria-label="Sign pins over time. Drag to choose a date range."></svg>
+        <div class="tl-foot" id="tlFoot"></div>
+      </div>
+    </section>
+  </main>
+
+  <nav class="toolbar" aria-label="Actions">
+    <button class="btn" id="filtersBtn" aria-controls="panel" aria-expanded="false">Filters</button>
+    <button class="btn primary" id="addPinBar"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M8 3v10M3 8h10"/></svg>Pin</button>
+    <button class="btn" id="trackBar">Track</button>
+  </nav>
+</div>
+
+<div class="backdrop" id="backdrop" hidden><div class="sheet" id="sheet" role="dialog" aria-modal="true"></div></div>
+<div class="toasts" id="toasts" aria-live="polite"></div>
+
+<script src="config.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.0/dist/umd/supabase.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
