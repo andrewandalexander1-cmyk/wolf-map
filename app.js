@@ -3,7 +3,7 @@
    device first (outbox) and synced when there's signal, so the app works offline. */
 (() => {
   'use strict';
-  const APP_VERSION = '1.0.1';
+  const APP_VERSION = '1.1.0';
   const CFG = window.WOLF_CONFIG || {};
   const $ = id => document.getElementById(id);
   const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -101,7 +101,7 @@
   let session = null, syncing = false, lastError = '', channel = null;
   let observer = store.get('wolfmap.observer', '');
   const COLS = {
-    pins: ['client_id', 'type', 'date', 'time', 'lat', 'lon', 'count', 'conf', 'name', 'notes', 'observer', 'source', 'updated_at', 'deleted_at'],
+    pins: ['client_id', 'type', 'date', 'time', 'lat', 'lon', 'count', 'conf', 'name', 'notes', 'observer', 'source', 'station', 'updated_at', 'deleted_at'],
     outings: ['client_id', 'date', 'start_time', 'end_time', 'km', 'km_source', 'route', 'name', 'notes', 'observer', 'source', 'updated_at', 'deleted_at'],
   };
   const saveCache = () => store.set('wolfmap.cache', db);
@@ -188,12 +188,23 @@
   }
   function points() {
     const poly = area() && area().poly;
-    return db.pins.filter(r => !r.deleted_at).map(r => ({
+    const out = db.pins.filter(r => !r.deleted_at).map(r => ({
       key: r.client_id, num: r.id, type: LABEL[r.type] ? r.type : 'OT', label: LABEL[r.type] || 'Other',
       lat: r.lat, lon: r.lon, date: r.date || '', time: r.time || '', count: r.count, conf: r.conf || '',
       name: r.name || '', notes: r.notes || '', observer: r.observer || '', src: r.source || '',
+      station: r.station || null, at: null,
       inArea: inside(poly, r.lat, r.lon), pending: pending(r.client_id),
     }));
+    // A detection logged at a camera station is drawn on (and counted at) its station
+    const cams = new Map(out.filter(p => p.type === 'CAM').map(p => [p.key, p]));
+    out.forEach(p => { if (p.station && cams.has(p.station)) p.at = cams.get(p.station); });
+    return out;
+  }
+  const stationName = s => s.name || 'Camera station';
+  function stationInfo(s) {
+    const all = P.filter(p => p.at === s).sort((a, b) => ((b.date || '') + (b.time || '')).localeCompare((a.date || '') + (a.time || '')));
+    const days = s.date ? Math.max(1, Math.round((todayDate() - toDate(s.date)) / 864e5) + 1) : 0;
+    return { all, shown: all.filter(d => passes(d)), days };
   }
   function tracks() {
     const poly = area() && area().poly;
@@ -230,7 +241,7 @@
   const inAreaOk = p => !state.areaOnly || !area() || p.inArea !== false;
   const textHit = p => {
     if (!state.q) return true;
-    const hay = [p.name, p.notes, p.label, p.type, p.observer, p.num ? '#' + p.num : ''].join(' ').toLowerCase();
+    const hay = [p.name, p.notes, p.label, p.type, p.observer, p.num ? '#' + p.num : '', p.at ? stationName(p.at) : ''].join(' ').toLowerCase();
     return state.q.toLowerCase().split(/\s+/).filter(Boolean).every(w => hay.includes(w));
   };
   const passes = (p, skip) => (skip === 'type' || state.types[p.type]) && (skip === 'conf' || state.conf[confKey(p)]) &&
@@ -327,7 +338,29 @@
   const pinColor = p => state.mode === 'age' ? bucket(p.date).color : (TYPE_COLOR[p.type] || '#8a979c');
   const srcText = s => !s || s === 'app' ? 'Added in the app' : s === 'chat' ? 'Logged in chat' : s.startsWith('import:') ? 'Imported from ' + s.slice(7) : s;
   const idPill = (p, prefix) => '<span class="pid" title="Use this ID in chat to edit or delete">' + (p.num ? prefix + p.num : 'Not synced yet') + '</span>';
+  function stationPopup(s) {
+    const { all, shown, days } = stationInfo(s);
+    const last = all.find(d => d.date), k = esc(s.key);
+    const rate = days && all.length ? (all.length / days * 100).toFixed(1) : '';
+    const wolves = d => d.count != null ? d.count + (d.count === 1 ? ' wolf' : ' wolves') : '? wolves';
+    const list = all.map(d => '<li' + (passes(d) ? '' : ' class="dim"') + '><span class="d-when">' + (d.date ? esc(fmtDate(d.date)) : 'No date') +
+      (d.time ? ', ' + esc(fmtTime(d.time)) : '') + '</span><span class="d-what">' + wolves(d) + (d.conf ? ' · ' + esc(d.conf) : '') +
+      (d.pending ? ' · <span class="warn">not synced</span>' : '') + '</span><button class="lnk" data-act="edit-pin" data-key="' + esc(d.key) + '">Edit</button></li>').join('');
+    return '<div class="pop"><div class="pop-head">' + badge('CAM', '#18262b') + '<h3>' + esc(stationName(s)) + '</h3>' + idPill(s, '#') + '</div>' +
+      '<div class="pop-name">Camera station</div>' + dl([
+        ['Set up', s.date ? whenCell(s.date) : '<span class="muted">Date not set</span>'],
+        ['Detections', all.length ? all.length + (shown.length !== all.length ? ' <span class="muted">(' + shown.length + ' match your filters)</span>' : '') : '<span class="muted">None yet</span>'],
+        last ? ['Last wolves', whenCell(last.date, last.time)] : null,
+        rate ? ['Rate', rate + ' per 100 camera-days'] : null,
+        s.notes ? ['Notes', esc(s.notes)] : null,
+        ['Location', s.lat.toFixed(5) + ', ' + s.lon.toFixed(5)],
+        s.inArea === false && area() ? ['Area', '<span class="warn">Outside the study area</span>'] : null,
+      ]) + (list ? '<ul class="dets">' + list + '</ul>' : '') +
+      '<div class="pop-actions"><button class="btn primary wide" data-act="log-det" data-key="' + k + '">Log detection</button></div>' +
+      '<div class="pop-actions"><button class="btn" data-act="edit-pin" data-key="' + k + '">Edit</button><button class="btn" data-act="move-pin" data-key="' + k + '">Move</button><button class="btn danger" data-act="del-pin" data-key="' + k + '">Delete</button></div></div>';
+  }
   function pointPopup(p) {
+    if (p.type === 'CAM') return stationPopup(p);
     const place = PLACES.has(p.type);
     const head = place ? (p.type === 'FAV' ? badge('★', '#f0b429') : badge('CAM', '#18262b')) : badge(p.type, pinColor(p));
     const showName = p.name && p.name !== p.type && p.name !== p.label;
@@ -354,10 +387,10 @@
       ['Source', esc(srcText(t.src))],
     ]) + '<div class="pop-actions"><button class="btn" data-act="edit-track" data-key="' + esc(t.key) + '">Edit</button><button class="btn danger" data-act="del-track" data-key="' + esc(t.key) + '">Delete</button></div></div>';
   }
-  function icon(p, faded) {
+  function icon(p, faded, n, nColor) {
     const f = faded ? ' faded' : '';
     if (p.type === 'FAV') return L.divIcon({ className: 'wm-icon', html: '<div class="place fav' + f + '">&#9733;</div>', iconSize: [26, 26], iconAnchor: [13, 13], popupAnchor: [0, -14] });
-    if (p.type === 'CAM') return L.divIcon({ className: 'wm-icon', html: '<div class="place cam' + f + '">CAM</div>', iconSize: [32, 20], iconAnchor: [16, 10], popupAnchor: [0, -11] });
+    if (p.type === 'CAM') return L.divIcon({ className: 'wm-icon', html: '<div class="place cam' + f + '">CAM' + (n ? '<span class="cnt" style="background:' + nColor + ';color:' + ink(nColor) + '">' + n + '</span>' : '') + '</div>', iconSize: [32, 20], iconAnchor: [16, 10], popupAnchor: [0, -11] });
     const bg = pinColor(p);
     return L.divIcon({ className: 'wm-icon', html: '<div class="pin' + (p.pending ? ' pending' : p.date ? '' : ' nodate') + f + '" style="background:' + bg + ';color:' + ink(bg) + '">' + esc(p.type) + '</div>', iconSize: [26, 26], iconAnchor: [13, 13], popupAnchor: [0, -14] });
   }
@@ -391,21 +424,27 @@
   }
   function drawPoints() {
     signLayer.clearLayers(); placeLayer.clearLayers();
-    const shown = []; let places = 0;
+    const shown = [], atCam = new Map(); let places = 0;
     for (const p of P) {
-      if (PLACES.has(p.type)) {
-        places++;
-        const m = textHit(p);
-        if (!state.places || (!m && !fade())) continue;
-        L.marker([p.lat, p.lon], { icon: icon(p, !m), title: p.name || p.label, zIndexOffset: m ? -1000 : -9000 }).bindPopup(() => pointPopup(p)).addTo(placeLayer);
-        continue;
-      }
+      if (PLACES.has(p.type)) continue;
       const m = passes(p);
       if (m) shown.push(p);
+      if (p.at) { if (m) atCam.set(p.at.key, (atCam.get(p.at.key) || []).concat(p)); continue; }   // shown as a count on its station
       if (!state.sign || (!m && !fade())) continue;
       const a = ageDays(p.date);
       L.marker([p.lat, p.lon], { icon: icon(p, !m), title: p.name || p.label, riseOnHover: true,
         zIndexOffset: !m ? -8000 : a === null ? 0 : 20000 - Math.min(Math.max(a, 0), 19999) }).bindPopup(() => pointPopup(p)).addTo(signLayer);
+    }
+    for (const p of P) {
+      if (!PLACES.has(p.type)) continue;
+      places++;
+      const dets = state.sign ? (atCam.get(p.key) || []) : [];
+      const m = textHit(p) || dets.length > 0;
+      if (!(state.places || dets.length) || (!m && !fade())) continue;
+      let color = '';
+      if (dets.length) { const newest = dets.reduce((a, b) => (b.date || '') > (a.date || '') ? b : a); color = state.mode === 'age' ? bucket(newest.date).color : TYPE_COLOR.CD; }
+      L.marker([p.lat, p.lon], { icon: icon(p, !m, dets.length, color), title: p.name || p.label, zIndexOffset: dets.length ? 21000 : m ? -1000 : -9000 })
+        .bindPopup(() => pointPopup(p), { maxWidth: 330 }).addTo(placeLayer);
     }
     $('placeCount').textContent = places || '';
     return shown;
@@ -436,7 +475,18 @@
     $('stKm').textContent = km.toFixed(1);
     $('stMi').textContent = 'km walked (' + (km * 0.621371).toFixed(1) + ' mi)';
     $('stOut').textContent = new Set(trks.map(t => t.date || t.key)).size;
-    $('stRate').textContent = km > 0 ? (sign.length / km * 10).toFixed(1) : '\u2013';
+    const walkSign = sign.filter(p => p.type !== 'CD').length, camDets = sign.filter(p => p.at).length;
+    $('stRate').textContent = km > 0 ? (walkSign / km * 10).toFixed(1) : '\u2013';
+    $('stCam').textContent = sign.filter(p => p.type === 'CD').length;
+    let camDays = 0;   // days each station was out, inside the chosen dates
+    const endIso = state.to && state.to < todayIso() ? state.to : todayIso();
+    P.forEach(s => {
+      if (s.type !== 'CAM' || !s.date || !inAreaOk(s)) return;
+      const start = state.from && state.from > s.date ? state.from : s.date;
+      const d = Math.round((toDate(endIso) - toDate(start)) / 864e5) + 1;
+      if (d > 0) camDays += d;
+    });
+    $('stCamRate').textContent = camDays ? (camDets / camDays * 100).toFixed(1) : '\u2013';
     $('trkCount').textContent = trks.length || '';
   }
   function renderStatus(sign) {
@@ -553,21 +603,26 @@
     const isNew = !row.client_id;
     let type = row.type || 'TR', conf = row.conf || '';
     const a = area(), inA = inside(a && a.poly, row.lat, row.lon);
+    const st = row.station ? db.pins.find(r => r.client_id === row.station && !r.deleted_at) : null;   // logging at a camera station
+    const title = st ? (isNew ? 'Log detection' : 'Edit detection' + (row.id ? ' #' + row.id : '')) : isNew ? 'New pin' : 'Edit pin' + (row.id ? ' #' + row.id : '');
     openSheet(
-      '<h2>' + (isNew ? 'New pin' : 'Edit pin' + (row.id ? ' #' + row.id : '')) + '</h2>' +
-      '<div class="sub">' + row.lat.toFixed(5) + ', ' + row.lon.toFixed(5) + (a ? (inA ? ' · inside the study area' : ' · outside the study area') : '') + '</div>' +
-      '<span class="label">What did you find?</span><div class="tgrid" id="f-type">' + TYPES.map(t => '<button type="button" class="tbtn" data-t="' + t[0] + '" aria-pressed="' + (t[0] === type) + '">' + badge(t[0] === 'FAV' ? '★' : t[0], t[2]) + esc(t[1]) + '</button>').join('') + '</div>' +
+      '<h2>' + title + '</h2>' +
+      '<div class="sub">' + (st ? 'At ' + esc(st.name || 'camera station') : row.lat.toFixed(5) + ', ' + row.lon.toFixed(5) + (a ? (inA ? ' · inside the study area' : ' · outside the study area') : '')) + '</div>' +
+      '<div' + (st ? ' hidden' : '') + '><span class="label">What did you find?</span></div><div class="tgrid" id="f-type"' + (st ? ' hidden' : '') + '>' + TYPES.map(t => '<button type="button" class="tbtn" data-t="' + t[0] + '" aria-pressed="' + (t[0] === type) + '">' + badge(t[0] === 'FAV' ? '★' : t[0], t[2]) + esc(t[1]) + '</button>').join('') + '</div>' +
       '<div id="f-countwrap"><span class="label">How many wolves?</span><div class="stepper"><button type="button" id="f-minus" aria-label="Fewer">−</button><input id="f-count" inputmode="numeric" type="number" min="0" value="' + (row.count != null ? row.count : '') + '" placeholder="?"><button type="button" id="f-plus" aria-label="More">+</button></div></div>' +
       '<div id="f-confwrap"><span class="label">Confidence</span><div class="chips" id="f-conf">' + [['C1', 'C1 Confirmed'], ['C2', 'C2 Probable'], ['C3', 'C3 Possible'], ['', 'Not rated']].map(c => '<button type="button" class="chip" data-c="' + c[0] + '" aria-pressed="' + (c[0] === conf) + '">' + c[1] + '</button>').join('') + '</div></div>' +
-      '<div class="two"><div><label class="label" for="f-date">Date</label><input type="date" id="f-date" value="' + esc(row.date || todayIso()) + '"></div><div><label class="label" for="f-time">Time</label><input type="time" id="f-time" value="' + esc(row.time || (isNew ? nowTime() : '')) + '"></div></div>' +
-      '<label class="label" for="f-name">Name <span style="color:var(--muted)">(optional, like CAM03 or "glassing knob")</span></label><input type="text" id="f-name" value="' + esc(row.name || '') + '">' +
-      '<label class="label" for="f-notes">Notes</label><textarea id="f-notes" placeholder="Direction, track width, prey, coat colors…">' + esc(row.notes || '') + '</textarea>' +
+      '<div class="two"><div><label class="label" for="f-date" id="f-datelab">Date</label><input type="date" id="f-date" value="' + esc(row.date || todayIso()) + '"></div><div><label class="label" for="f-time">Time</label><input type="time" id="f-time" value="' + esc(row.time != null ? row.time : isNew ? nowTime() : '') + '"></div></div>' +
+      '<div' + (st ? ' hidden' : '') + '><label class="label" for="f-name">Name <span style="color:var(--muted)">(optional, like CAM03 or "glassing knob")</span></label><input type="text" id="f-name" value="' + esc(row.name || '') + '"></div>' +
+      '<label class="label" for="f-notes">Notes</label><textarea id="f-notes" placeholder="' + (st ? 'Photo or video file, direction of travel, coat colors…' : 'Direction, track width, prey, coat colors…') + '">' + esc(row.notes || '') + '</textarea>' +
       '<label class="label" for="f-obs">Logged by</label><input type="text" id="f-obs" value="' + esc(row.observer || observer) + '">' +
-      '<div class="actions"><button type="button" class="btn" id="f-cancel">Cancel</button><button type="button" class="btn primary" id="f-save">' + (isNew ? 'Save pin' : 'Save changes') + '</button></div>',
+      '<div class="actions">' + (st && !isNew ? '<button type="button" class="btn danger" id="f-del">Delete</button>' : '') + '<button type="button" class="btn" id="f-cancel">Cancel</button>' + (st && isNew ? '<button type="button" class="btn" id="f-again">Save, log another</button>' : '') +
+        '<button type="button" class="btn primary" id="f-save">' + (!isNew ? 'Save changes' : st ? 'Save' : 'Save pin') + '</button></div>',
       s => {
         const syncType = () => {
           s.querySelectorAll('#f-type .tbtn').forEach(b => b.setAttribute('aria-pressed', b.dataset.t === type));
           $('f-countwrap').hidden = PLACES.has(type); $('f-confwrap').hidden = PLACES.has(type);
+          $('f-datelab').textContent = type === 'CAM' ? 'Date set up' : 'Date';
+          $('f-name').placeholder = type === 'CAM' ? 'CAM01' : '';
         };
         syncType();
         $('f-type').addEventListener('click', e => { const b = e.target.closest('[data-t]'); if (b) { type = b.dataset.t; syncType(); } });
@@ -575,20 +630,25 @@
         $('f-minus').onclick = () => { const v = parseInt($('f-count').value, 10); $('f-count').value = isNaN(v) || v <= 1 ? '' : v - 1; };
         $('f-plus').onclick = () => { const v = parseInt($('f-count').value, 10); $('f-count').value = isNaN(v) ? 1 : v + 1; };
         $('f-cancel').onclick = () => closeSheet(true);
-        $('f-save').onclick = () => {
+        const submit = again => {
           const cnt = parseInt($('f-count').value, 10), obs = $('f-obs').value.trim();
           if (obs) { observer = obs; store.set('wolfmap.observer', obs); }
           const out = {
-            client_id: row.client_id || uuid(), type, lat: row.lat, lon: row.lon,
+            client_id: row.client_id || uuid(), type, lat: st ? st.lat : row.lat, lon: st ? st.lon : row.lon,
             count: PLACES.has(type) || isNaN(cnt) ? null : cnt, conf: PLACES.has(type) ? '' : conf,
             date: $('f-date').value || null, time: $('f-time').value || null,
-            name: $('f-name').value.trim() || null, notes: $('f-notes').value.trim() || null,
-            observer: obs || null, source: row.source || 'app', deleted_at: null,
+            name: st ? null : $('f-name').value.trim() || null, notes: $('f-notes').value.trim() || null,
+            observer: obs || null, source: row.source || 'app', station: st ? st.client_id : null, deleted_at: null,
           };
           closeSheet(false);
           if (mode === 'pin' || mode === 'move') cancelMode(true);
-          save('pins', out, isNew ? (LABEL[type] || 'Pin') + ' pin saved' : 'Pin updated');
+          save('pins', out, st ? (isNew ? 'Detection logged at ' + (st.name || 'the station') : 'Detection updated') : isNew ? (LABEL[type] || 'Pin') + ' pin saved' : 'Pin updated');
+          if (st) nearbyVisitCheck(out);
+          if (again) pinForm({ type: 'CD', station: st.client_id, lat: st.lat, lon: st.lon, conf: out.conf, date: out.date, time: '' });
         };
+        $('f-save').onclick = () => submit(false);
+        if ($('f-again')) $('f-again').onclick = () => submit(true);
+        if ($('f-del')) $('f-del').onclick = () => { closeSheet(false); deletePin(row.client_id); };
       },
       () => { if (mode === 'pin') cancelMode(); });   // backed out of a new pin: leave pin mode (a recording keeps going)
   }
@@ -684,7 +744,10 @@
     if (mode === 'pin') { pinForm({ lat: ll.lat, lon: ll.lng }); }
     else if (mode === 'move') {
       const row = db.pins.find(r => r.client_id === modeKey); cancelMode(true);
-      if (row) save('pins', { client_id: row.client_id, lat: ll.lat, lon: ll.lng }, 'Pin moved');
+      if (!row) return;
+      const dets = row.type === 'CAM' ? db.pins.filter(r => r.station === row.client_id && !r.deleted_at) : [];
+      dets.forEach(r => save('pins', { client_id: r.client_id, lat: ll.lat, lon: ll.lng }));
+      save('pins', { client_id: row.client_id, lat: ll.lat, lon: ll.lng }, dets.length ? 'Station and its ' + dets.length + ' detection' + (dets.length === 1 ? '' : 's') + ' moved' : 'Pin moved');
     }
   }
   map.on('click', e => {
@@ -745,8 +808,18 @@
   function deletePin(key) {
     const row = db.pins.find(r => r.client_id === key); if (!row) return;
     map.closePopup();
-    save('pins', { client_id: key, deleted_at: new Date().toISOString() });
-    toast('Pin deleted', 'Undo', () => save('pins', { client_id: key, deleted_at: null }, 'Pin restored'), 7000);
+    const keys = [key].concat(row.type === 'CAM' ? db.pins.filter(r => r.station === key && !r.deleted_at).map(r => r.client_id) : []);
+    const now = new Date().toISOString();
+    keys.forEach(k => save('pins', { client_id: k, deleted_at: now }));
+    const what = keys.length > 1 ? 'Station and its ' + (keys.length - 1) + ' detection' + (keys.length === 2 ? '' : 's') + ' deleted' : row.station ? 'Detection deleted' : 'Pin deleted';
+    toast(what, 'Undo', () => { keys.forEach(k => save('pins', { client_id: k, deleted_at: null })); toast('Restored'); }, 9000);
+  }
+  // Camera studies usually treat photos less than 30 minutes apart as one visit
+  function nearbyVisitCheck(d) {
+    if (!d.date || !d.time) return;
+    const mins = t => { const [h, m] = t.split(':').map(Number); return h * 60 + m; };
+    const close = db.pins.some(r => r.station === d.station && r.client_id !== d.client_id && !r.deleted_at && r.date === d.date && r.time && Math.abs(mins(r.time) - mins(d.time)) < 30);
+    if (close) toast('Another detection here is less than 30 minutes apart. Camera studies usually count that as the same visit.', null, null, 8000);
   }
   function deleteTrack(key) {
     map.closePopup();
@@ -759,6 +832,7 @@
     if (act === 'edit-pin') { map.closePopup(); const r = db.pins.find(x => x.client_id === k); if (r) pinForm(r); }
     else if (act === 'move-pin') { map.closePopup(); const r = db.pins.find(x => x.client_id === k); if (r) { map.panTo([r.lat, r.lon]); setMode('move', k); } }
     else if (act === 'del-pin') deletePin(k);
+    else if (act === 'log-det') { map.closePopup(); const s = db.pins.find(x => x.client_id === k); if (s) pinForm({ type: 'CD', station: k, lat: s.lat, lon: s.lon, conf: 'C1', time: '' }); }
     else if (act === 'edit-track') { map.closePopup(); const r = db.outings.find(x => x.client_id === k); if (r) trackForm(r, 'edit'); }
     else if (act === 'del-track') deleteTrack(k);
     else if (act === 'place-here') placeAt(map.getCenter());

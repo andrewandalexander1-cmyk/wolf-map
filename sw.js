@@ -1,5 +1,5 @@
 /* Wolf Map service worker: lets the app open offline and keeps recently viewed map tiles. */
-const VERSION = 'wolfmap-1.0.2';
+const VERSION = 'wolfmap-1.1.0';
 const TILES = 'wolfmap-tiles';
 const MAX_TILES = 4000;
 const SHELL = ['./', './index.html', './app.js', './config.js', './manifest.webmanifest',
