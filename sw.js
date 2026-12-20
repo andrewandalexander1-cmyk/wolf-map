@@ -1,9 +1,9 @@
 /* Wolf Map service worker: lets the app open offline and keeps recently viewed map tiles. */
-const VERSION = 'wolfmap-1.0.1';
+const VERSION = 'wolfmap-1.0.2';
 const TILES = 'wolfmap-tiles';
 const MAX_TILES = 4000;
 const SHELL = ['./', './index.html', './app.js', './config.js', './manifest.webmanifest',
-  './icons/icon-192.png', './icons/icon-512.png', './icons/apple-touch-icon.png'];
+  './icon-192.png', './icon-512.png', './apple-touch-icon.png'];
 const LIBS = ['https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css',
   'https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js',
   'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.0/dist/umd/supabase.js'];
@@ -11,8 +11,11 @@ const TILE_HOSTS = ['basemap.nationalmap.gov', 'server.arcgisonline.com', 'tile.
 const LIB_HOSTS = ['cdnjs.cloudflare.com', 'cdn.jsdelivr.net', 'fonts.googleapis.com', 'fonts.gstatic.com'];
 
 self.addEventListener('install', e => {
-  e.waitUntil(caches.open(VERSION).then(c => c.addAll(SHELL).then(() =>
-    Promise.all(LIBS.map(u => fetch(u, { mode: 'cors' }).then(r => r.ok && c.put(u, r)).catch(() => {}))))));
+  // Cache each file on its own, so one missing file can't switch off offline mode.
+  e.waitUntil(caches.open(VERSION).then(c => Promise.all([
+    ...SHELL.map(u => c.add(u).catch(() => {})),
+    ...LIBS.map(u => fetch(u, { mode: 'cors' }).then(r => r.ok && c.put(u, r)).catch(() => {})),
+  ])));
   self.skipWaiting();
 });
 self.addEventListener('activate', e => {
