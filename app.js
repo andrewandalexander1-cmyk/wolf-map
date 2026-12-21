@@ -3,7 +3,7 @@
    device first (outbox) and synced when there's signal, so the app works offline. */
 (() => {
   'use strict';
-  const APP_VERSION = '1.1.0';
+  const APP_VERSION = '1.2.0';
   const CFG = window.WOLF_CONFIG || {};
   const $ = id => document.getElementById(id);
   const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -96,13 +96,16 @@
 
   // ------------------------------------------------------------ data layer --
   const sb = window.supabase.createClient(CFG.supabaseUrl, CFG.supabaseKey, { auth: { persistSession: true, autoRefreshToken: true } });
-  const db = Object.assign({ pins: [], outings: [], settings: {} }, store.get('wolfmap.cache', {}));
+  const db = Object.assign({ pins: [], outings: [], camera_checks: [], settings: {} }, store.get('wolfmap.cache', {}));
+  if (!Array.isArray(db.camera_checks)) db.camera_checks = [];   // cache from before v1.2
   let outbox = store.get('wolfmap.outbox', []);
-  let session = null, syncing = false, lastError = '', channel = null;
+  let session = null, syncing = false, lastError = '', channel = null, checkChannel = null;
+  let checksReady = true;   // false when the database doesn't have the v1.2 camera_checks table yet
   let observer = store.get('wolfmap.observer', '');
   const COLS = {
     pins: ['client_id', 'type', 'date', 'time', 'lat', 'lon', 'count', 'conf', 'name', 'notes', 'observer', 'source', 'station', 'updated_at', 'deleted_at'],
     outings: ['client_id', 'date', 'start_time', 'end_time', 'km', 'km_source', 'route', 'name', 'notes', 'observer', 'source', 'updated_at', 'deleted_at'],
+    camera_checks: ['client_id', 'station', 'date', 'time', 'status', 'last_good', 'issue', 'left_running', 'notes', 'observer', 'source', 'updated_at', 'deleted_at'],
   };
   const saveCache = () => store.set('wolfmap.cache', db);
   const saveOutbox = () => store.set('wolfmap.outbox', outbox);
@@ -127,35 +130,48 @@
   async function flush() {
     if (syncing || !navigator.onLine || !session || !outbox.length) { renderSync(); return; }
     syncing = true; renderSync();
+    let failed = null;
     try {
-      while (outbox.length) {
-        const job = outbox[0];
-        const res = await sb.from(job.table).upsert(job.row, { onConflict: 'client_id' }).select('id, client_id').single();
-        if (res.error) throw res.error;
-        const local = db[job.table].find(r => r.client_id === job.row.client_id);
+      const tried = new Set();   // a row that fails waits for the next sync instead of blocking the rest
+      for (;;) {
+        const job = outbox.find(j => !tried.has(j)); if (!job) break;
+        tried.add(job);
+        const sent = job.row;
+        const res = await sb.from(job.table).upsert(sent, { onConflict: 'client_id' }).select('id, client_id').single();
+        if (res.error) { failed = res.error; continue; }
+        const local = (db[job.table] || []).find(r => r.client_id === sent.client_id);
         if (local) local.id = res.data.id;
-        outbox.shift(); saveOutbox(); saveCache();
+        if (job.row === sent) outbox.splice(outbox.indexOf(job), 1);   // edited while uploading: keep it queued
+        else tried.delete(job);                                         // ...and send the newer version now
+        saveOutbox(); saveCache();
       }
-      lastError = '';
+      lastError = failed ? failed.message || String(failed) : '';
+      if (failed && /camera_checks/.test(lastError)) lastError = 'Camera checks need the v1.2 database update. ' + lastError;
     } catch (e) {
       lastError = (e && e.message) || String(e);
     } finally {
       syncing = false; renderSync(); render();
     }
   }
+  let pulledOnce = false;
   async function pull() {
     if (!navigator.onLine || !session) { renderSync(); return; }
-    const [p, o, s] = await Promise.all([
+    const [p, o, s, c] = await Promise.all([
       sb.from('pins').select('*').order('id'),
       sb.from('outings').select('*').order('id'),
       sb.from('settings').select('*'),
+      sb.from('camera_checks').select('*').order('id'),
     ]);
     const err = p.error || o.error || s.error;
     if (err) { lastError = err.message; renderSync(); return; }
     db.pins = p.data; db.outings = o.data;
     db.settings = Object.fromEntries(s.data.map(r => [r.key, r.value]));
+    checksReady = !c.error;   // a missing v1.2 table must not stop pins and tracks from loading
+    if (checksReady) db.camera_checks = c.data;
     outbox.forEach(j => applyLocal(j.table, j.row));   // unsynced local changes stay on top
-    lastError = ''; saveCache(); areaCache = null; render(); renderSync();
+    lastError = checksReady ? '' : 'Camera checks need the v1.2 database update (' + c.error.message + ')';
+    saveCache(); areaCache = null; render(); renderSync();
+    if (!pulledOnce) { pulledOnce = true; backupNag(); }
   }
   let pullTimer = 0;
   const pullSoon = () => { clearTimeout(pullTimer); pullTimer = setTimeout(pull, 400); };
@@ -163,13 +179,17 @@
     if (channel || !sb.channel) return;
     const onChange = payload => {
       const row = payload.new;
-      if (!row || !row.client_id || pending(row.client_id)) return;
+      if (!row || !row.client_id || pending(row.client_id) || !db[payload.table]) return;
       applyLocal(payload.table, row); saveCache(); render();
     };
     channel = sb.channel('wolfmap')
       .on('postgres_changes', { event: '*', schema: 'public', table: 'pins' }, onChange)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'outings' }, onChange)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'settings' }, pullSoon)
+      .subscribe();
+    // Its own channel, so a database without the v1.2 table can't break live updates for pins and tracks
+    checkChannel = sb.channel('wolfmap-checks')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'camera_checks' }, onChange)
       .subscribe();
   }
 
@@ -201,10 +221,61 @@
     return out;
   }
   const stationName = s => s.name || 'Camera station';
+
+  /* -- camera-days (pure: tested on their own) ------------------------------------
+     A station counts as running from its set-up date. Each check-in says whether the
+     camera was working when you got there and whether it was running when you left.
+     Found down: it ran through the date of its last good photo (if that's blank, the
+     midpoint since the last visit, flagged as estimated). Left not running: nothing
+     counts until a later check leaves it running. No check since: running until today. */
+  const dayDiff = (a, b) => Math.round((toDate(b) - toDate(a)) / 864e5);
+  function cameraSpans(setup, checks, today) {
+    if (!setup) return { spans: [], running: false, estimated: false, endedOn: null };
+    const list = checks.filter(c => c.date && c.date >= setup && !c.deleted_at)
+      .sort((a, b) => (a.date + (a.time || '')).localeCompare(b.date + (b.time || '')));
+    const spans = []; let cur = setup, running = true, estimated = false, endedOn = null;
+    for (const c of list) {
+      if (c.date > today) break;
+      if (running) {
+        let end = c.date;
+        if (c.status === 'down') {
+          if (c.last_good) end = c.last_good < cur ? cur : c.last_good > c.date ? c.date : c.last_good;
+          else { end = iso(addDays(toDate(cur), Math.floor(dayDiff(cur, c.date) / 2))); estimated = true; }
+        }
+        spans.push([cur, end]);
+      }
+      running = c.left_running !== false;
+      if (!running) endedOn = c.date;
+      cur = c.date;
+    }
+    if (running && cur <= today) spans.push([cur, today]);
+    const merged = [];   // spans touch on check days: merge so no day counts twice
+    for (const s of spans) {
+      const last = merged[merged.length - 1];
+      if (last && s[0] <= last[1]) { if (s[1] > last[1]) last[1] = s[1]; } else merged.push([s[0], s[1]]);
+    }
+    return { spans: merged, running, estimated, endedOn: running ? null : endedOn };
+  }
+  function spanDays(spans, from, to) {   // days inside [from, to]; either can be '' for open-ended
+    let n = 0;
+    for (const [a, b] of spans) {
+      const s = from && from > a ? from : a, e = to && to < b ? to : b;
+      if (e >= s) n += dayDiff(s, e) + 1;
+    }
+    return n;
+  }
+  /* -- end camera-days -- */
+
+  const checksAt = key => db.camera_checks.filter(c => c.station === key && !c.deleted_at);
   function stationInfo(s) {
     const all = P.filter(p => p.at === s).sort((a, b) => ((b.date || '') + (b.time || '')).localeCompare((a.date || '') + (a.time || '')));
-    const days = s.date ? Math.max(1, Math.round((todayDate() - toDate(s.date)) / 864e5) + 1) : 0;
-    return { all, shown: all.filter(d => passes(d)), days };
+    const checks = checksAt(s.key).sort((a, b) => ((b.date || '') + (b.time || '')).localeCompare((a.date || '') + (a.time || '')));
+    const today = todayIso(), cs = cameraSpans(s.date, checks, today);
+    const days = spanDays(cs.spans, '', today);
+    const outTo = cs.running ? today : cs.endedOn;   // days it was out in the field
+    const elapsed = s.date && outTo && outTo >= s.date ? dayDiff(s.date, outTo) + 1 : 0;
+    return { all, shown: all.filter(d => passes(d)), checks, days, down: Math.max(0, elapsed - days), running: cs.running,
+      estimated: cs.estimated, endedOn: cs.endedOn, spans: cs.spans, lastCheck: checks[0] || null };
   }
   function tracks() {
     const poly = area() && area().poly;
@@ -338,25 +409,42 @@
   const pinColor = p => state.mode === 'age' ? bucket(p.date).color : (TYPE_COLOR[p.type] || '#8a979c');
   const srcText = s => !s || s === 'app' ? 'Added in the app' : s === 'chat' ? 'Logged in chat' : s.startsWith('import:') ? 'Imported from ' + s.slice(7) : s;
   const idPill = (p, prefix) => '<span class="pid" title="Use this ID in chat to edit or delete">' + (p.num ? prefix + p.num : 'Not synced yet') + '</span>';
+  const ISSUES = [['battery', 'Dead batteries'], ['card', 'Card full'], ['lens', 'Snow or fog on lens'], ['moved', 'Knocked or moved'], ['damaged', 'Damaged or stolen'], ['other', 'Other']];
+  const ISSUE_NAME = Object.fromEntries(ISSUES);
+  const checkWhat = c => c.status === 'down'
+    ? '<span class="warn">Found down</span>' + (c.issue ? ' (' + esc((ISSUE_NAME[c.issue] || c.issue).toLowerCase()) + ')' : '')
+    : 'Working';
   function stationPopup(s) {
-    const { all, shown, days } = stationInfo(s);
-    const last = all.find(d => d.date), k = esc(s.key);
+    const info = stationInfo(s), { all, shown, checks, days } = info;
+    const last = all.find(d => d.date), k = esc(s.key), lc = info.lastCheck;
     const rate = days && all.length ? (all.length / days * 100).toFixed(1) : '';
     const wolves = d => d.count != null ? d.count + (d.count === 1 ? ' wolf' : ' wolves') : '? wolves';
-    const list = all.map(d => '<li' + (passes(d) ? '' : ' class="dim"') + '><span class="d-when">' + (d.date ? esc(fmtDate(d.date)) : 'No date') +
-      (d.time ? ', ' + esc(fmtTime(d.time)) : '') + '</span><span class="d-what">' + wolves(d) + (d.conf ? ' · ' + esc(d.conf) : '') +
-      (d.pending ? ' · <span class="warn">not synced</span>' : '') + '</span><button class="lnk" data-act="edit-pin" data-key="' + esc(d.key) + '">Edit</button></li>').join('');
+    const when = (d, t) => '<span class="d-when">' + (d ? esc(fmtDate(d)) : 'No date') + (t ? ', ' + esc(fmtTime(t)) : '') + '</span>';
+    const rows = all.map(d => ({ at: (d.date || '') + (d.time || ''), html: '<li' + (passes(d) ? '' : ' class="dim"') + '>' + when(d.date, d.time) +
+      '<span class="d-what">' + wolves(d) + (d.conf ? ' · ' + esc(d.conf) : '') + (d.pending ? ' · <span class="warn">not synced</span>' : '') +
+      '</span><button class="lnk" data-act="edit-pin" data-key="' + esc(d.key) + '">Edit</button></li>' }))
+      .concat(checks.map(c => ({ at: (c.date || '') + (c.time || ''), html: '<li class="chk">' + when(c.date, c.time) +
+        '<span class="d-what"><b>Check:</b> ' + checkWhat(c) + (c.left_running === false ? ' · left not running' : '') + (pending(c.client_id) ? ' · <span class="warn">not synced</span>' : '') +
+        '</span><button class="lnk" data-act="edit-check" data-key="' + esc(c.client_id) + '">Edit</button></li>' })))
+      .sort((a, b) => b.at.localeCompare(a.at)).map(r => r.html).join('');
+    const status = !s.date ? null : !info.running
+      ? ['Status', '<span class="warn">Not running</span> since ' + esc(fmtDate(info.endedOn))]
+      : lc ? ['Last check', whenCell(lc.date) + '<br>' + checkWhat(lc)]
+        : ['Last check', '<span class="muted">Never checked</span>'];
     return '<div class="pop"><div class="pop-head">' + badge('CAM', '#18262b') + '<h3>' + esc(stationName(s)) + '</h3>' + idPill(s, '#') + '</div>' +
       '<div class="pop-name">Camera station</div>' + dl([
         ['Set up', s.date ? whenCell(s.date) : '<span class="muted">Date not set</span>'],
+        status,
+        s.date ? ['Camera-days', days + (info.down ? ' <span class="muted">(' + info.down + ' day' + (info.down === 1 ? '' : 's') + ' down)</span>' : '') +
+          (info.estimated ? ' <span class="muted">· partly estimated</span>' : '')] : null,
         ['Detections', all.length ? all.length + (shown.length !== all.length ? ' <span class="muted">(' + shown.length + ' match your filters)</span>' : '') : '<span class="muted">None yet</span>'],
         last ? ['Last wolves', whenCell(last.date, last.time)] : null,
         rate ? ['Rate', rate + ' per 100 camera-days'] : null,
         s.notes ? ['Notes', esc(s.notes)] : null,
         ['Location', s.lat.toFixed(5) + ', ' + s.lon.toFixed(5)],
         s.inArea === false && area() ? ['Area', '<span class="warn">Outside the study area</span>'] : null,
-      ]) + (list ? '<ul class="dets">' + list + '</ul>' : '') +
-      '<div class="pop-actions"><button class="btn primary wide" data-act="log-det" data-key="' + k + '">Log detection</button></div>' +
+      ]) + (rows ? '<ul class="dets">' + rows + '</ul>' : '') +
+      '<div class="pop-actions"><button class="btn primary" data-act="log-det" data-key="' + k + '">Log detection</button><button class="btn" data-act="log-check" data-key="' + k + '">Log check</button></div>' +
       '<div class="pop-actions"><button class="btn" data-act="edit-pin" data-key="' + k + '">Edit</button><button class="btn" data-act="move-pin" data-key="' + k + '">Move</button><button class="btn danger" data-act="del-pin" data-key="' + k + '">Delete</button></div></div>';
   }
   function pointPopup(p) {
@@ -478,13 +566,11 @@
     const walkSign = sign.filter(p => p.type !== 'CD').length, camDets = sign.filter(p => p.at).length;
     $('stRate').textContent = km > 0 ? (walkSign / km * 10).toFixed(1) : '\u2013';
     $('stCam').textContent = sign.filter(p => p.type === 'CD').length;
-    let camDays = 0;   // days each station was out, inside the chosen dates
-    const endIso = state.to && state.to < todayIso() ? state.to : todayIso();
+    let camDays = 0;   // days each station was actually running, inside the chosen dates
+    const today = todayIso();
     P.forEach(s => {
       if (s.type !== 'CAM' || !s.date || !inAreaOk(s)) return;
-      const start = state.from && state.from > s.date ? state.from : s.date;
-      const d = Math.round((toDate(endIso) - toDate(start)) / 864e5) + 1;
-      if (d > 0) camDays += d;
+      camDays += spanDays(cameraSpans(s.date, checksAt(s.key), today).spans, state.from, state.to);
     });
     $('stCamRate').textContent = camDays ? (camDets / camDays * 100).toFixed(1) : '\u2013';
     $('trkCount').textContent = trks.length || '';
@@ -653,6 +739,64 @@
       () => { if (mode === 'pin') cancelMode(); });   // backed out of a new pin: leave pin mode (a recording keeps going)
   }
 
+  // camera check form
+  function checkForm(row) {
+    const st = db.pins.find(r => r.client_id === row.station && !r.deleted_at);
+    if (!st) return;
+    const isNew = !row.client_id;
+    let status = row.status || 'working', left = row.left_running !== false, issue = row.issue || '';
+    const prev = checksAt(st.client_id).filter(c => c.client_id !== row.client_id && c.date && c.date <= (row.date || todayIso()))
+      .sort((a, b) => (b.date + (b.time || '')).localeCompare(a.date + (a.time || '')))[0];
+    const since = prev ? 'your last check on ' + fmtDate(prev.date) : st.date ? 'set-up on ' + fmtDate(st.date) : 'the last visit';
+    const chip = (grp, val, on, text) => '<button type="button" class="chip" data-' + grp + '="' + val + '" aria-pressed="' + on + '">' + text + '</button>';
+    openSheet(
+      '<h2>' + (isNew ? 'Camera check' : 'Edit check' + (row.id ? ' K' + row.id : '')) + '</h2>' +
+      '<div class="sub">At ' + esc(st.name || 'camera station') + '. Log every visit, even when nothing is wrong: it keeps the camera-days honest.</div>' +
+      '<div class="two"><div><label class="label" for="k-date">Date</label><input type="date" id="k-date" value="' + esc(row.date || todayIso()) + '"></div>' +
+        '<div><label class="label" for="k-time">Time</label><input type="time" id="k-time" value="' + esc(row.time != null ? row.time : isNew ? nowTime() : '') + '"></div></div>' +
+      '<span class="label">How was the camera when you got there?</span><div class="chips" id="k-status">' +
+        chip('s', 'working', status === 'working', 'Working') + chip('s', 'down', status === 'down', 'Not working') + '</div>' +
+      '<div id="k-downwrap">' +
+        '<label class="label" for="k-lastgood">Date of the last good photo</label><input type="date" id="k-lastgood" value="' + esc(row.last_good || '') + '">' +
+        '<div class="note">Check the timestamp on the last usable photo. No photos since ' + esc(since) + '? Use that date. Leave it blank only if you can\'t tell; the app then estimates.</div>' +
+        '<span class="label">What went wrong?</span><div class="chips" id="k-issue">' + ISSUES.map(i => chip('i', i[0], i[0] === issue, esc(i[1]))).join('') + '</div>' +
+      '</div>' +
+      '<span class="label">When you left</span><div class="chips" id="k-left">' +
+        chip('l', '1', left, 'Running') + chip('l', '0', !left, 'Not running (pulled or still broken)') + '</div>' +
+      '<label class="label" for="k-notes">Notes</label><textarea id="k-notes" placeholder="Battery %, card swapped, photos on the card, aim changed…">' + esc(row.notes || '') + '</textarea>' +
+      '<label class="label" for="k-obs">Logged by</label><input type="text" id="k-obs" value="' + esc(row.observer || observer) + '">' +
+      '<div class="actions">' + (!isNew ? '<button type="button" class="btn danger" id="k-del">Delete</button>' : '') + '<button type="button" class="btn" id="k-cancel">Cancel</button>' +
+        '<button type="button" class="btn primary" id="k-save">' + (isNew ? 'Save check' : 'Save changes') + '</button></div>',
+      s => {
+        const sync = () => {
+          s.querySelectorAll('#k-status .chip').forEach(b => b.setAttribute('aria-pressed', b.dataset.s === status));
+          s.querySelectorAll('#k-issue .chip').forEach(b => b.setAttribute('aria-pressed', b.dataset.i === issue));
+          s.querySelectorAll('#k-left .chip').forEach(b => b.setAttribute('aria-pressed', (b.dataset.l === '1') === left));
+          $('k-downwrap').hidden = status !== 'down';
+        };
+        sync();
+        $('k-status').addEventListener('click', e => { const b = e.target.closest('[data-s]'); if (b) { status = b.dataset.s; sync(); } });
+        $('k-issue').addEventListener('click', e => { const b = e.target.closest('[data-i]'); if (b) { issue = issue === b.dataset.i ? '' : b.dataset.i; sync(); } });
+        $('k-left').addEventListener('click', e => { const b = e.target.closest('[data-l]'); if (b) { left = b.dataset.l === '1'; sync(); } });
+        $('k-cancel').onclick = () => closeSheet(true);
+        if ($('k-del')) $('k-del').onclick = () => { closeSheet(false); deleteCheck(row.client_id); };
+        $('k-save').onclick = () => {
+          const date = $('k-date').value, lastGood = status === 'down' ? $('k-lastgood').value : '', obs = $('k-obs').value.trim();
+          if (!date) { toast('Add the date of the check.'); return; }
+          if (st.date && date < st.date) { toast('That date is before the station was set up (' + fmtDate(st.date) + ').'); return; }
+          if (lastGood && lastGood > date) { toast('The last good photo can\'t be after the check.'); return; }
+          if (obs) { observer = obs; store.set('wolfmap.observer', obs); }
+          const out = {
+            client_id: row.client_id || uuid(), station: st.client_id, date, time: $('k-time').value || null,
+            status, last_good: lastGood || null, issue: status === 'down' ? issue || null : null, left_running: left,
+            notes: $('k-notes').value.trim() || null, observer: obs || null, source: row.source || 'app', deleted_at: null,
+          };
+          closeSheet(false);
+          save('camera_checks', out, isNew ? 'Check logged at ' + (st.name || 'the station') : 'Check updated');
+        };
+      });
+  }
+
   // track form
   function trackForm(row, origin) {   // origin: 'rec' | 'draw' | 'edit'
     const isNew = !row.client_id, km0 = row.km != null ? +(+row.km).toFixed(2) : '';
@@ -809,10 +953,24 @@
     const row = db.pins.find(r => r.client_id === key); if (!row) return;
     map.closePopup();
     const keys = [key].concat(row.type === 'CAM' ? db.pins.filter(r => r.station === key && !r.deleted_at).map(r => r.client_id) : []);
+    const chk = row.type === 'CAM' ? checksAt(key).map(c => c.client_id) : [];
     const now = new Date().toISOString();
     keys.forEach(k => save('pins', { client_id: k, deleted_at: now }));
-    const what = keys.length > 1 ? 'Station and its ' + (keys.length - 1) + ' detection' + (keys.length === 2 ? '' : 's') + ' deleted' : row.station ? 'Detection deleted' : 'Pin deleted';
-    toast(what, 'Undo', () => { keys.forEach(k => save('pins', { client_id: k, deleted_at: null })); toast('Restored'); }, 9000);
+    chk.forEach(k => save('camera_checks', { client_id: k, deleted_at: now }));
+    const nd = keys.length - 1, parts = [];
+    if (nd) parts.push(nd + ' detection' + (nd === 1 ? '' : 's'));
+    if (chk.length) parts.push(chk.length + ' check' + (chk.length === 1 ? '' : 's'));
+    const what = parts.length ? 'Station and its ' + parts.join(' and ') + ' deleted' : row.station ? 'Detection deleted' : 'Pin deleted';
+    toast(what, 'Undo', () => {
+      keys.forEach(k => save('pins', { client_id: k, deleted_at: null }));
+      chk.forEach(k => save('camera_checks', { client_id: k, deleted_at: null }));
+      toast('Restored');
+    }, 9000);
+  }
+  function deleteCheck(key) {
+    map.closePopup();
+    save('camera_checks', { client_id: key, deleted_at: new Date().toISOString() });
+    toast('Check deleted', 'Undo', () => save('camera_checks', { client_id: key, deleted_at: null }, 'Check restored'), 7000);
   }
   // Camera studies usually treat photos less than 30 minutes apart as one visit
   function nearbyVisitCheck(d) {
@@ -833,6 +991,14 @@
     else if (act === 'move-pin') { map.closePopup(); const r = db.pins.find(x => x.client_id === k); if (r) { map.panTo([r.lat, r.lon]); setMode('move', k); } }
     else if (act === 'del-pin') deletePin(k);
     else if (act === 'log-det') { map.closePopup(); const s = db.pins.find(x => x.client_id === k); if (s) pinForm({ type: 'CD', station: k, lat: s.lat, lon: s.lon, conf: 'C1', time: '' }); }
+    else if (act === 'log-check') {
+      if (!checksReady) { toast('Camera checks need the v1.2 database update first. Andrew: run the v1.2 SQL in Supabase.', null, null, 8000); return; }
+      map.closePopup(); checkForm({ station: k });
+    }
+    else if (act === 'edit-check') { map.closePopup(); const c = db.camera_checks.find(x => x.client_id === k); if (c) checkForm(c); }
+    else if (act === 'exp-backup') exportBackup();
+    else if (act === 'exp-geojson') exportGeojson();
+    else if (act === 'exp-csv') exportCsv();
     else if (act === 'edit-track') { map.closePopup(); const r = db.outings.find(x => x.client_id === k); if (r) trackForm(r, 'edit'); }
     else if (act === 'del-track') deleteTrack(k);
     else if (act === 'place-here') placeAt(map.getCenter());
@@ -870,6 +1036,164 @@
   $('fit').onclick = fitAll;
   $('sync').onclick = () => { flush(); pull(); };
 
+  // ------------------------------------------------------------ export + backup --
+  /* -- file helpers (pure: tested on their own) -- */
+  function csvCell(v) {
+    if (v == null) return '';
+    let s = typeof v === 'object' ? JSON.stringify(v) : String(v);
+    if (typeof v === 'string' && /^[=+\-@]/.test(s) && isNaN(Number(s))) s = "'" + s;   // keep spreadsheets from running it as a formula
+    return /[",\r\n]/.test(s) || s !== s.trim() ? '"' + s.replace(/"/g, '""') + '"' : s;
+  }
+  const toCsv = (cols, rows) => '\uFEFF' + [cols.join(',')].concat(rows.map(r => cols.map(c => csvCell(r[c])).join(','))).join('\r\n') + '\r\n';
+  const CRC = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
+  const crc32 = b => { let c = 0xFFFFFFFF; for (let i = 0; i < b.length; i++) c = CRC[(c ^ b[i]) & 255] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; };
+  function zipFiles(files, when) {   // [{ name, text }] → Blob of an uncompressed .zip
+    const enc = new TextEncoder(), parts = [], central = [], d = when || new Date(); let off = 0;
+    const tm = (d.getHours() << 11) | (d.getMinutes() << 5) | (d.getSeconds() >> 1), dt = ((d.getFullYear() - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate();
+    for (const f of files) {
+      const name = enc.encode(f.name), data = enc.encode(f.text), crc = crc32(data);
+      const h = new DataView(new ArrayBuffer(30)), c = new DataView(new ArrayBuffer(46));
+      [[0, 0x04034b50, 4], [4, 20, 2], [6, 0x0800, 2], [8, 0, 2], [10, tm, 2], [12, dt, 2], [14, crc, 4], [18, data.length, 4], [22, data.length, 4], [26, name.length, 2], [28, 0, 2]]
+        .forEach(([o, v, n]) => n === 4 ? h.setUint32(o, v, true) : h.setUint16(o, v, true));
+      [[0, 0x02014b50, 4], [4, 20, 2], [6, 20, 2], [8, 0x0800, 2], [10, 0, 2], [12, tm, 2], [14, dt, 2], [16, crc, 4], [20, data.length, 4], [24, data.length, 4],
+        [28, name.length, 2], [30, 0, 2], [32, 0, 2], [34, 0, 2], [36, 0, 2], [38, 0, 4], [42, off, 4]]
+        .forEach(([o, v, n]) => n === 4 ? c.setUint32(o, v, true) : c.setUint16(o, v, true));
+      parts.push(new Uint8Array(h.buffer), name, data); central.push(new Uint8Array(c.buffer), name);
+      off += 30 + name.length + data.length;
+    }
+    const size = central.reduce((a, b) => a + b.length, 0), e = new DataView(new ArrayBuffer(22));
+    [[0, 0x06054b50, 4], [4, 0, 2], [6, 0, 2], [8, files.length, 2], [10, files.length, 2], [12, size, 4], [16, off, 4], [20, 0, 2]]
+      .forEach(([o, v, n]) => n === 4 ? e.setUint32(o, v, true) : e.setUint16(o, v, true));
+    return new Blob(parts.concat(central, [new Uint8Array(e.buffer)]), { type: 'application/zip' });
+  }
+  /* -- end file helpers -- */
+
+  async function saveFile(name, blob) {   // phones: the share sheet (Save to Files, AirDrop…); computers: a download
+    const file = typeof File === 'function' ? new File([blob], name, { type: blob.type }) : null;
+    if (file && matchMedia('(pointer: coarse)').matches && navigator.canShare && navigator.canShare({ files: [file] })) {
+      try { await navigator.share({ files: [file] }); return true; }
+      catch (e) { if (e && e.name === 'AbortError') return false; }   // anything else: fall back to a download
+    }
+    const url = URL.createObjectURL(blob), a = document.createElement('a');
+    a.href = url; a.download = name; a.rel = 'noopener'; document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+    return true;
+  }
+  const stamp = () => todayIso();
+  const live = arr => arr.filter(r => !r.deleted_at);
+  function stationRows() {
+    const pts = points(), today = todayIso();
+    return pts.filter(p => p.type === 'CAM').map(s => {
+      const cs = cameraSpans(s.date, checksAt(s.key), today), days = spanDays(cs.spans, '', today);
+      const outTo = cs.running ? today : cs.endedOn, elapsed = s.date && outTo && outTo >= s.date ? dayDiff(s.date, outTo) + 1 : 0;
+      const dets = pts.filter(p => p.station === s.key).length;
+      const lc = checksAt(s.key).sort((a, b) => ((b.date || '') + (b.time || '')).localeCompare((a.date || '') + (a.time || '')))[0];
+      return { id: s.num, name: s.name, set_up: s.date || null, lat: s.lat, lon: s.lon, in_study_area: s.inArea, detections: dets,
+        camera_days: days, days_down: Math.max(0, elapsed - days), detections_per_100_camera_days: days ? +(dets / days * 100).toFixed(2) : null,
+        running: s.date ? cs.running : null, not_running_since: cs.endedOn, camera_days_estimated: cs.estimated,
+        last_check: lc ? lc.date : null, last_check_status: lc ? lc.status : null, notes: s.notes || null, client_id: s.key };
+    });
+  }
+  function pinRows() {
+    const pts = points(), byKey = new Map(pts.map(p => [p.key, p]));
+    return pts.map(p => {
+      const raw = db.pins.find(r => r.client_id === p.key) || {}, st = p.station ? byKey.get(p.station) : null;
+      return { id: p.num, type: p.type, type_name: p.label, date: p.date || null, time: p.time || null, lat: p.lat, lon: p.lon, count: p.count,
+        conf: p.conf || null, name: p.name || null, notes: p.notes || null, observer: p.observer || null, source: p.src || null,
+        station_id: st ? st.num : null, station_name: st ? st.name || null : null, in_study_area: p.inArea, client_id: p.key,
+        station_client_id: p.station, created_at: raw.created_at || null, updated_at: raw.updated_at || null };
+    });
+  }
+  function trackRows() {
+    return tracks().map(t => {
+      const raw = db.outings.find(r => r.client_id === t.key) || {};
+      return { id: t.num, name: t.name, date: t.date || null, start_time: t.start || null, end_time: t.end || null, km: t.km || null,
+        km_source: t.kmSource || null, km_in_study_area: area() ? +t.kmIn.toFixed(3) : null, points: (raw.route || []).length,
+        notes: t.notes || null, observer: t.observer || null, source: t.src || null, client_id: t.key, created_at: raw.created_at || null, updated_at: raw.updated_at || null };
+    });
+  }
+  function checkRows() {
+    const byKey = new Map(db.pins.map(r => [r.client_id, r]));
+    return live(db.camera_checks).map(c => {
+      const st = byKey.get(c.station) || {};
+      return { id: c.id || null, station_id: st.id || null, station_name: st.name || null, date: c.date, time: c.time || null, status: c.status,
+        last_good: c.last_good || null, issue: c.issue || null, left_running: c.left_running !== false, notes: c.notes || null,
+        observer: c.observer || null, source: c.source || null, client_id: c.client_id, station_client_id: c.station };
+    });
+  }
+  const exportNote = () => toast(outbox.length ? 'Saved. It includes ' + outbox.length + ' change' + (outbox.length === 1 ? '' : 's') + ' that haven\'t uploaded yet.' : 'Saved.');
+  async function exportBackup() {
+    const body = JSON.stringify({
+      app: 'Wolf Map', format: 'wolfmap-backup-1', version: APP_VERSION, exported_at: new Date().toISOString(), exported_by: observer || null,
+      unsynced_changes: outbox.length, note: 'Everything in the app, deleted rows included. Exact locations: keep this file private.',
+      tables: { pins: db.pins, outings: db.outings, camera_checks: db.camera_checks, settings: db.settings },
+    });
+    closeSheet(false);
+    if (!(await saveFile('wolfmap-backup-' + stamp() + '.json', new Blob([body], { type: 'application/json' })))) return;
+    exportNote(); markBackedUp();
+  }
+  async function exportGeojson() {
+    const f = (geometry, props) => ({ type: 'Feature', geometry, properties: props });
+    const pt = r => ({ type: 'Point', coordinates: [r.lon, r.lat] });
+    const stations = new Map(stationRows().map(s => [s.client_id, s]));
+    const camStats = s => s ? { detections: s.detections, camera_days: s.camera_days, days_down: s.days_down,
+      detections_per_100_camera_days: s.detections_per_100_camera_days, running: s.running, last_check: s.last_check } : {};
+    const layerOf = p => p.type === 'CAM' ? 'camera_station' : p.type === 'FAV' ? 'place' : p.station_client_id ? 'camera_detection' : 'sign';
+    const features = pinRows().map(p => f(pt(p), Object.assign({ layer: layerOf(p) }, p, p.type === 'CAM' ? camStats(stations.get(p.client_id)) : {})));
+    trackRows().forEach(t => {
+      const raw = db.outings.find(r => r.client_id === t.client_id) || {}, route = Array.isArray(raw.route) ? raw.route : [];
+      features.push(f(route.length > 1 ? { type: 'LineString', coordinates: route.map(c => [c[1], c[0]]) } : null, Object.assign({ layer: 'track' }, t)));
+    });
+    checkRows().forEach(c => { const s = stations.get(c.station_client_id); features.push(f(s ? pt(s) : null, Object.assign({ layer: 'camera_check' }, c))); });
+    const a = area();
+    if (a && a.poly) features.push(f({ type: 'Polygon', coordinates: [a.poly.map(c => [c[1], c[0]]).concat([[a.poly[0][1], a.poly[0][0]]])] }, { layer: 'study_area', label: a.label }));
+    const body = JSON.stringify({ type: 'FeatureCollection', name: 'Wolf Map ' + stamp(), features });
+    closeSheet(false);
+    if (await saveFile('wolfmap-' + stamp() + '.geojson', new Blob([body], { type: 'application/geo+json' }))) exportNote();
+  }
+  async function exportCsv() {
+    const cols = rows => rows.length ? Object.keys(rows[0]) : ['id'];
+    const P1 = pinRows(), T1 = trackRows(), K1 = checkRows(), S1 = stationRows();
+    const blob = zipFiles([
+      { name: 'pins.csv', text: toCsv(cols(P1), P1) },
+      { name: 'tracks.csv', text: toCsv(cols(T1), T1) },
+      { name: 'camera_checks.csv', text: toCsv(cols(K1), K1) },
+      { name: 'camera_stations.csv', text: toCsv(cols(S1), S1) },
+      { name: 'README.txt', text: 'Wolf Map export, ' + new Date().toLocaleString() + ', version ' + APP_VERSION + '.\r\n\r\n' +
+        'pins.csv: every sign pin, camera station, detection and favorite spot (deleted ones left out).\r\n' +
+        'tracks.csv: every outing. The routes themselves are in the GeoJSON export.\r\n' +
+        'camera_checks.csv: every camera check-in.\r\n' +
+        'camera_stations.csv: one row per station with camera-days, days down and the detection rate.\r\n\r\n' +
+        'Exact locations: keep these files private.\r\n' },
+    ]);
+    closeSheet(false);
+    if (await saveFile('wolfmap-csv-' + stamp() + '.zip', blob)) exportNote();
+  }
+  function lastBackup() {   // the newest of this device's note and the team's shared note
+    const a = db.settings && db.settings.last_backup, b = store.get('wolfmap.lastBackup', null);
+    return [a, b].filter(x => x && x.at).sort((x, y) => y.at.localeCompare(x.at))[0] || null;
+  }
+  async function markBackedUp() {
+    const v = { at: new Date().toISOString(), by: observer || null };
+    store.set('wolfmap.lastBackup', v);
+    db.settings = Object.assign({}, db.settings, { last_backup: v }); saveCache();
+    if (navigator.onLine && session) { try { await sb.from('settings').upsert({ key: 'last_backup', value: v }); } catch (e) { /* this device still remembers it */ } }
+  }
+  function backupNag() {   // once a day at most, and only when there's real data
+    if (!live(db.pins).length && !live(db.outings).length) return;
+    if (store.get('wolfmap.backupNag', '') === todayIso()) return;
+    const lb = lastBackup(), days = lb ? Math.floor((Date.now() - Date.parse(lb.at)) / 864e5) : null;
+    if (days !== null && days < 7) return;
+    store.set('wolfmap.backupNag', todayIso());
+    toast(days === null ? 'The field data has never been backed up.' : 'Last backup was ' + days + ' days ago.', 'Back up now', exportBackup, 12000);
+  }
+  const backupText = () => {
+    const lb = lastBackup();
+    if (!lb) return '<span style="color:var(--red)">Never backed up.</span>';
+    const d = Math.floor((Date.now() - Date.parse(lb.at)) / 864e5);
+    return 'Last backup ' + (d === 0 ? 'today' : d === 1 ? 'yesterday' : d + ' days ago') + (lb.by ? ' by ' + esc(lb.by) : '') + '.' + (d >= 7 ? ' <span style="color:var(--red)">Time for a new one.</span>' : '');
+  };
+
   // menu
   $('menuBtn').onclick = () => {
     const a = area(), raw = a && a.raw;
@@ -877,6 +1201,10 @@
       '<label class="label" for="m-obs">Your name on this device</label><input type="text" id="m-obs" value="' + esc(observer) + '" placeholder="Andrew">' +
       '<span class="label">Study area</span><div>' + (raw && raw.type === 'circle' ? esc(raw.radius_km + ' km circle around ' + raw.center[0].toFixed(5) + ', ' + raw.center[1].toFixed(5)) : raw ? 'Custom outline' : 'Not set') + '</div>' +
       '<span class="label">Sync</span><div>' + (outbox.length ? outbox.length + ' change' + (outbox.length === 1 ? '' : 's') + ' waiting to upload.' : 'Everything is uploaded.') + (lastError ? '<br><span style="color:var(--red)">Last problem: ' + esc(lastError) + '</span>' : '') + '</div>' +
+      '<span class="label">Back up and export</span><div>' + backupText() + '</div>' +
+      '<div class="exp"><button class="btn primary" data-act="exp-backup">Full backup</button><button class="btn" data-act="exp-geojson">GeoJSON</button><button class="btn" data-act="exp-csv">CSV</button></div>' +
+      '<div class="note">Full backup: everything, once a week; keep it in the project folder. GeoJSON: maps and GIS. CSV: spreadsheets (a .zip of tables). ' +
+        'Every file has exact locations: never post, upload or share it publicly.</div>' +
       '<span class="label">Install the app</span><div class="note" style="margin-top:0">iPhone: open this page in Safari, tap Share, then <b>Add to Home Screen</b>. Computer: in Chrome, use the install icon in the address bar.</div>' +
       '<div class="actions"><button class="btn" data-act="sign-out">Sign out</button><button class="btn" data-act="sync-now">Sync now</button><button class="btn primary" data-act="close-sheet">Done</button></div>',
       () => { $('m-obs').addEventListener('change', e => { observer = e.target.value.trim(); store.set('wolfmap.observer', observer); }); });
